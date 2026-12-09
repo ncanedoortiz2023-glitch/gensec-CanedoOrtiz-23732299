@@ -1,4 +1,4 @@
-"""Offline checks for the header tool and its MCP stdio entry point."""
+"""Offline tests for all six website security tools and the MCP stdio entry point."""
 
 import asyncio
 import os
@@ -90,6 +90,19 @@ def test_head_preserves_header_values_and_does_not_follow_redirect(monkeypatch):
             "Strict-Transport-Security", "X-Frame-Options", "Referrer-Policy",
             "Permissions-Policy",
         ],
+    }
+
+
+def test_successful_response_with_no_security_headers(monkeypatch):
+    monkeypatch.setenv(server.ALLOWED_ORIGINS_ENV, "https://audit.example")
+    monkeypatch.setattr(server, "_public_address", Mock(return_value="1.1.1.1"))
+    monkeypatch.setattr(server, "_head", Mock(return_value=(200, {})))
+
+    assert server.check_security_headers("https://audit.example") == {
+        "ok": True,
+        "status_code": 200,
+        "present": {},
+        "missing": list(server.SECURITY_HEADERS),
     }
 
 
