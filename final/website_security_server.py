@@ -113,6 +113,16 @@ def _public_address(host: str) -> str:
 def _head(
     origin: tuple[str, str, int], path: str, address: str
 ) -> tuple[int, dict[str, list[str]]]:
+    return _response_headers(origin, path, address, "HEAD", SECURITY_HEADERS)
+
+
+def _response_headers(
+    origin: tuple[str, str, int],
+    path: str,
+    address: str,
+    method: str,
+    names: tuple[str, ...],
+) -> tuple[int, dict[str, list[str]]]:
     scheme, host, port = origin
     connection_type = (
         http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
@@ -125,11 +135,11 @@ def _head(
 
     connection._create_connection = connect_to_validated_address
     try:
-        connection.request("HEAD", path)
+        connection.request(method, path)
         with connection.getresponse() as response:
             headers = {
                 name: values
-                for name in SECURITY_HEADERS
+                for name in names
                 if (values := response.headers.get_all(name))
             }
             return response.status, headers
@@ -324,6 +334,200 @@ def check_https_configuration(url: str) -> dict[str, Any]:
         http["error"] = "The HTTP origin is not authorized."
 
     return {"ok": True, "https": https, "http": http}
+
+
+def _cookie_attributes(header: str) -> dict[str, Any]:
+    pair, *fields = header.split(";")
+    name, separator, _ = pair.strip().partition("=")
+    if not separator or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
+        return {"status": "malformed"}
+
+    attributes = {}
+    for field in fields:
+        key, _, value = field.strip().partition("=")
+        attributes[key.strip().lower()] = value.strip().lower()
+
+    missing = [
+        label for label in ("Secure", "HttpOnly", "SameSite")
+        if label.lower() not in attributes
+    ]
+    findings = []
+    same_site = attributes.get("samesite")
+    if same_site is not None:
+        if same_site not in {"strict", "lax", "none"}:
+            findings.append("invalid_samesite")
+            same_site = None
+        elif same_site == "none" and "secure" not in attributes:
+            findings.append("samesite_none_requires_secure")
+
+    return {
+        "status": "parsed",
+        "name": name,
+        "secure": "secure" in attributes,
+        "http_only": "httponly" in attributes,
+        "same_site": same_site,
+        "missing_attributes": missing,
+        "findings": findings,
+    }
+
+
+@mcp.tool(structured_output=True)
+def check_cookie_security(url: str) -> dict[str, Any]:
+    """Inspect cookie security attributes on the first response from an authorized URL.
+
+    Invoke when the user asks whether cookies set by a page include Secure,
+    HttpOnly, and SameSite. Inspect each Set-Cookie header separately from one
+    read-only GET, without reading the body or following redirects. Results
+    include cookie names and recognized security attributes. Cookie values and
+    raw headers are omitted. An empty cookie list means the response set none.
+    Missing attributes should be evaluated in light of each cookie's purpose.
+    """
+    try:
+        origin, request_target = _parse_url(url)
+        if origin not in _allowed_origins():
+            return {"ok": False, "error": "The target origin is not authorized."}
+        address = _public_address(origin[1])
+        status, headers = _response_headers(
+            origin, request_target, address, "GET", ("Set-Cookie",)
+        )
+    except CONNECTION_ERRORS as error:
+        return {"ok": False, **_connection_failure(error)}
+
+    cookies = [_cookie_attributes(value) for value in headers.get("Set-Cookie", ())]
+    return {
+        "ok": True,
+        "status_code": status,
+        "cookies_returned": bool(cookies),
+        "cookies": cookies,
+    }
+
+
+def _mail_query(name: str, record_type: str) -> tuple[dict[str, Any], list]:
+    try:
+        answer = dns.resolver.resolve(
+            f"{name}.", record_type, lifetime=TIMEOUT_SECONDS, search=False
+        )
+        return {"status": "present"}, list(answer)
+    except dns.resolver.NXDOMAIN:
+        return {"status": "name_not_found"}, []
+    except dns.resolver.NoAnswer:
+        return {"status": "missing"}, []
+    except CONNECTION_ERRORS as error:
+        return {"status": "error", **_connection_failure(error)}, []
+
+
+def _mail_txt(name: str, version: str) -> dict[str, Any]:
+    result, records = _mail_query(name, "TXT")
+    texts = [b"".join(record.strings).decode("utf-8", errors="replace") for record in records]
+    pattern = r"^v=spf1(?:\s|$)" if version == "spf1" else r"^v\s*=\s*DMARC1(?:\s*;|\s*$)"
+    matches = [text for text in texts if re.match(pattern, text, re.IGNORECASE)]
+    if not matches and result["status"] == "present":
+        result["status"] = "missing"
+    result["records"] = matches
+    return result
+
+
+def _spf_findings(records: list[str]) -> tuple[list[str], bool]:
+    if len(records) > 1:
+        return ["multiple_spf_records"], False
+    if not records:
+        return [], False
+    mechanisms = records[0].lower().split()[1:]
+    for mechanism in mechanisms:
+        if mechanism in {"all", "+all"}:
+            return ["spf_allows_any_sender"], False
+        if mechanism in {"~all", "?all"}:
+            return ["spf_does_not_fail_unauthorized_senders"], False
+        if mechanism == "-all":
+            return [], mechanisms == ["-all"]
+    if not any(mechanism.startswith("redirect=") for mechanism in mechanisms):
+        return ["spf_has_no_explicit_fallback"], False
+    return [], False
+
+
+def _dmarc_findings(records: list[str]) -> list[str]:
+    if len(records) > 1:
+        return ["multiple_dmarc_records"]
+    if not records:
+        return []
+
+    tags = {}
+    for field in records[0].split(";"):
+        if not field.strip():
+            continue
+        key, separator, value = field.strip().partition("=")
+        key = key.strip().lower()
+        if not separator or not key or key in tags:
+            return ["invalid_dmarc_tags"]
+        tags[key] = value.strip().lower()
+
+    findings = []
+    policy = tags.get("p")
+    if policy == "none":
+        findings.append("dmarc_monitoring_only")
+    elif policy not in {"quarantine", "reject"}:
+        findings.append("invalid_or_missing_dmarc_policy")
+    if "pct" in tags:
+        percentage = tags["pct"]
+        if not re.fullmatch(r"[0-9]{1,3}", percentage) or int(percentage) > 100:
+            findings.append("invalid_dmarc_percentage")
+        elif int(percentage) < 100:
+            findings.append("dmarc_partial_policy")
+    return findings
+
+
+@mcp.tool(structured_output=True)
+def analyze_email_security_records(domain: str) -> dict[str, Any]:
+    """Check direct SPF, DMARC, and MX records for an authorized DNS domain.
+
+    Invoke when the user asks about email security for a specific domain.
+    Supply a bare domain name matching a host in WEBSITE_SECURITY_ALLOWED_ORIGINS.
+    The tool queries TXT at the domain and at _dmarc, and MX at the domain.
+    It reports missing records separately from lookup failures and highlights
+    common weak policies. Missing records warrant review if the domain sends
+    or receives mail. A null MX explicitly declines inbound mail, and an SPF
+    record containing only -all declares no authorized senders. This is a
+    direct record check without SPF include expansion or inherited DMARC lookup.
+    """
+    try:
+        if any(character in domain for character in "/?#:@[]"):
+            raise ValueError("Supply a bare DNS domain without a scheme, path, or port.")
+        (_, host, _), _ = _parse_url(f"https://{domain}")
+        if re.fullmatch(r"[0-9.]+", host) or "." not in host:
+            raise ValueError("Supply a fully qualified DNS domain rather than an IP address.")
+        if not any(origin[1] == host for origin in _allowed_origins()):
+            return {"ok": False, "error": "The domain is not authorized."}
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
+
+    spf = _mail_txt(host, "spf1")
+    spf["findings"], no_senders = _spf_findings(spf["records"])
+    spf["declares_no_authorized_senders"] = no_senders
+    dmarc = _mail_txt(f"_dmarc.{host}", "dmarc1")
+    dmarc["findings"] = _dmarc_findings(dmarc["records"])
+
+    mx, answers = _mail_query(host, "MX")
+    mx["records"] = sorted(
+        ({"preference": record.preference, "exchange": record.exchange.to_text()}
+         for record in answers),
+        key=lambda record: (record["preference"], record["exchange"]),
+    )
+    null_mx = mx["records"] == [{"preference": 0, "exchange": "."}]
+    mx["declares_no_inbound_mail"] = null_mx
+    mx["findings"] = (
+        ["invalid_null_mx"]
+        if not null_mx and any(record["exchange"] == "." for record in mx["records"])
+        else []
+    )
+
+    return {
+        "ok": all(result["status"] != "error" for result in (spf, dmarc, mx)),
+        "domain": host,
+        "spf": spf,
+        "dmarc": dmarc,
+        "mx": mx,
+        "interpretation": "Assess missing records against the domain's intended email use.",
+    }
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import dns.exception
+import dns.rdata
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import pytest
@@ -123,6 +124,7 @@ def test_tool_can_be_discovered_and_called_over_stdio():
                     tools = (await session.list_tools()).tools
                     assert {tool.name for tool in tools} == {
                         "check_security_headers", "analyze_ssl_certificate", "check_https_configuration",
+                        "check_cookie_security", "analyze_email_security_records",
                     }
                     result = await session.call_tool(
                         "check_security_headers", {"url": "https://audit.example"}
@@ -131,8 +133,14 @@ def test_tool_can_be_discovered_and_called_over_stdio():
                         "ok": False,
                         "error": "The target origin is not authorized.",
                     }
-                    for name in ("analyze_ssl_certificate", "check_https_configuration"):
-                        result = await session.call_tool(name, {"url": "https://audit.example"})
+                    calls = {
+                        "analyze_ssl_certificate": {"url": "https://audit.example"},
+                        "check_https_configuration": {"url": "https://audit.example"},
+                        "check_cookie_security": {"url": "https://audit.example"},
+                        "analyze_email_security_records": {"domain": "audit.example"},
+                    }
+                    for name, arguments in calls.items():
+                        result = await session.call_tool(name, arguments)
                         assert not result.isError
                         assert result.structuredContent["ok"] is False
 
@@ -277,3 +285,119 @@ def test_new_tools_reject_authorized_private_address(monkeypatch):
     for tool in (server.analyze_ssl_certificate, server.check_https_configuration):
         assert tool(origin)["ok"] is False
     connect.assert_not_called()
+
+
+def test_cookie_check_reads_separate_headers_and_redacts_values(monkeypatch, authorized_website):
+    client, peer = socket.socketpair()
+    with client, peer:
+        peer.settimeout(1)
+        peer.sendall(
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://different.example/\r\n"
+            b"Set-Cookie: session=session-secret; SECURE; httponly; SameSite=Lax\r\n"
+            b"Set-Cookie: prefs=prefs-secret; Expires=Wed, 01 Jan 2040 00:00:00 GMT; SameSite=None\r\n"
+            b"Set-Cookie: session=new-secret; SameSite=attribute-secret\r\n"
+            b"Set-Cookie: malformed-secret\r\n\r\n"
+        )
+        connection = Mock(wraps=client, close=Mock(), setsockopt=Mock())
+        connect = Mock(return_value=connection)
+        monkeypatch.setattr(server.socket, "create_connection", connect)
+        result = server.check_cookie_security("http://audit.example/page")
+        assert peer.recv(4096).startswith(b"GET /page HTTP/1.1\r\n")
+        connect.assert_called_once_with(("1.1.1.1", 80), server.TIMEOUT_SECONDS, None)
+
+    assert "secret" not in repr(result)
+    assert result["status_code"] == 302
+    assert result["cookies_returned"] is True
+    session, prefs, repeated_session, malformed = result["cookies"]
+    assert session == {
+        "status": "parsed", "name": "session", "secure": True, "http_only": True,
+        "same_site": "lax", "missing_attributes": [], "findings": [],
+    }
+    assert prefs["missing_attributes"] == ["Secure", "HttpOnly"]
+    assert prefs["findings"] == ["samesite_none_requires_secure"]
+    assert repeated_session["name"] == "session"
+    assert repeated_session["same_site"] is None
+    assert repeated_session["findings"] == ["invalid_samesite"]
+    assert malformed == {"status": "malformed"}
+
+
+def test_cookie_check_distinguishes_no_cookies_from_missing_attributes(
+    monkeypatch, authorized_website
+):
+    response = Mock(side_effect=[(200, {}), (200, {"Set-Cookie": ["test=hidden"]})])
+    monkeypatch.setattr(server, "_response_headers", response)
+    assert server.check_cookie_security("https://audit.example") == {
+        "ok": True, "status_code": 200, "cookies_returned": False, "cookies": [],
+    }
+    result = server.check_cookie_security("https://audit.example")
+    assert result["cookies_returned"] is True
+    assert result["cookies"][0]["missing_attributes"] == ["Secure", "HttpOnly", "SameSite"]
+
+
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionRefusedError])
+def test_cookie_check_reports_connection_errors(monkeypatch, authorized_website, error):
+    monkeypatch.setattr(server, "_response_headers", Mock(side_effect=error))
+    result = server.check_cookie_security("https://audit.example")
+    assert result["ok"] is False
+    assert "cookies" not in result
+
+
+def test_email_records_detect_weak_policies_and_join_txt_chunks(monkeypatch, authorized_website):
+    responses = {
+        ("audit.example.", "TXT"): ['"unrelated text"', '"v=spf1 " "+all"'],
+        ("_dmarc.audit.example.", "TXT"): ['"v=DMARC1; p=none; pct=50"'],
+        ("audit.example.", "MX"): ["20 backup.audit.example.", "10 mail.audit.example."],
+    }
+
+    def resolve(name, kind, *, lifetime, search):
+        assert lifetime == server.TIMEOUT_SECONDS
+        assert search is False
+        return [dns.rdata.from_text("IN", kind, value) for value in responses[(name, kind)]]
+
+    monkeypatch.setattr(server.dns.resolver, "resolve", resolve)
+    result = server.analyze_email_security_records("AUDIT.example.")
+    assert result["ok"] is True
+    assert result["domain"] == "audit.example"
+    assert result["spf"]["records"] == ["v=spf1 +all"]
+    assert result["spf"]["findings"] == ["spf_allows_any_sender"]
+    assert result["dmarc"]["findings"] == ["dmarc_monitoring_only", "dmarc_partial_policy"]
+    assert result["mx"]["records"] == [
+        {"preference": 10, "exchange": "mail.audit.example."},
+        {"preference": 20, "exchange": "backup.audit.example."},
+    ]
+
+
+def test_email_records_recognize_no_mail_and_absent_dmarc(monkeypatch, authorized_website):
+    resolve = Mock(side_effect=[
+        [dns.rdata.from_text("IN", "TXT", '"v=spf1 -all"')],
+        server.dns.resolver.NXDOMAIN,
+        [dns.rdata.from_text("IN", "MX", "0 .")],
+    ])
+    monkeypatch.setattr(server.dns.resolver, "resolve", resolve)
+    result = server.analyze_email_security_records("audit.example")
+    assert result["ok"] is True
+    assert result["spf"]["declares_no_authorized_senders"] is True
+    assert result["dmarc"]["status"] == "name_not_found"
+    assert result["mx"]["declares_no_inbound_mail"] is True
+    assert result["mx"]["findings"] == []
+
+
+def test_email_records_distinguish_missing_and_failed_lookups(monkeypatch, authorized_website):
+    monkeypatch.setattr(server.dns.resolver, "resolve", Mock(side_effect=[
+        server.dns.resolver.NoAnswer, dns.exception.Timeout, ConnectionRefusedError,
+    ]))
+    result = server.analyze_email_security_records("audit.example")
+    assert result["ok"] is False
+    assert result["spf"]["status"] == "missing"
+    assert result["dmarc"]["status"] == "error"
+    assert "timed out" in result["dmarc"]["error"]
+    assert result["mx"]["status"] == "error"
+
+
+@pytest.mark.parametrize("domain", ["https://audit.example", "1.1.1.1", "different.example"])
+def test_email_records_validate_and_authorize_before_querying(monkeypatch, authorized_website, domain):
+    resolve = Mock()
+    monkeypatch.setattr(server.dns.resolver, "resolve", resolve)
+    assert server.analyze_email_security_records(domain)["ok"] is False
+    resolve.assert_not_called()
