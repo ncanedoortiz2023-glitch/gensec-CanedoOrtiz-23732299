@@ -125,6 +125,7 @@ def test_tool_can_be_discovered_and_called_over_stdio():
                     assert {tool.name for tool in tools} == {
                         "check_security_headers", "analyze_ssl_certificate", "check_https_configuration",
                         "check_cookie_security", "analyze_email_security_records",
+                        "calculate_security_score",
                     }
                     result = await session.call_tool(
                         "check_security_headers", {"url": "https://audit.example"}
@@ -143,6 +144,10 @@ def test_tool_can_be_discovered_and_called_over_stdio():
                         result = await session.call_tool(name, arguments)
                         assert not result.isError
                         assert result.structuredContent["ok"] is False
+                    score = await session.call_tool("calculate_security_score", {"results": {}})
+                    assert not score.isError
+                    assert score.structuredContent["overall_score"] is None
+                    assert score.structuredContent["coverage_percent"] == 0
 
     asyncio.run(verify())
 
@@ -401,3 +406,136 @@ def test_email_records_validate_and_authorize_before_querying(monkeypatch, autho
     monkeypatch.setattr(server.dns.resolver, "resolve", resolve)
     assert server.analyze_email_security_records(domain)["ok"] is False
     resolve.assert_not_called()
+
+
+def test_security_score_awards_full_budget_for_completed_passing_checks():
+    result = server.calculate_security_score({
+        "check_security_headers": {
+            "ok": True,
+            "present": {name: ["configured"] for name in server.SECURITY_HEADERS},
+            "missing": [],
+        },
+        "analyze_ssl_certificate": {"ok": True, "hostname_valid": True, "days_remaining": 30},
+        "check_https_configuration": {
+            "ok": True,
+            "https": {"available": True},
+            "http": {"redirects_to_https": True},
+        },
+        "check_cookie_security": {
+            "ok": True,
+            "cookies_returned": True,
+            "cookies": [
+                {"status": "parsed", "secure": True, "http_only": True, "same_site": "strict"},
+                {"status": "parsed", "secure": True, "http_only": True, "same_site": "none"},
+            ],
+        },
+        "analyze_email_security_records": {
+            "ok": True,
+            "spf": {"status": "present", "records": ["v=spf1 -all"], "findings": []},
+            "dmarc": {"status": "present", "records": ["v=DMARC1; p=reject"], "findings": []},
+            "mx": {
+                "status": "present",
+                "records": [{"preference": 10, "exchange": "mail.example."}],
+                "findings": [],
+            },
+        },
+    })
+    assert result["overall_score"] == 100
+    assert result["coverage_percent"] == 100
+    assert result["breakdown"] == {
+        "budget_points": 100, "applicable_points": 100, "completed_points": 100, "earned_points": 100,
+    }
+    assert [category["earned_points"] for category in result["category_scores"].values()] == [
+        30, 25, 20, 15, 10,
+    ]
+    assert result["weaknesses"] == []
+
+
+def test_security_score_normalizes_only_completed_applicable_checks():
+    result = server.calculate_security_score({
+        "check_security_headers": {
+            "ok": True,
+            "present": {"Content-Security-Policy": ["default-src 'self'"]},
+            "missing": ["X-Frame-Options"],
+        },
+        "analyze_ssl_certificate": {"ok": False, "hostname_valid": None, "verification_code": 10},
+        "check_https_configuration": {
+            "ok": True,
+            "https": {"available": False, "error": "The target lookup or connection timed out."},
+            "http": {"redirects_to_https": True, "redirect_origin_authorized": False},
+        },
+        "check_cookie_security": {
+            "ok": True,
+            "cookies_returned": True,
+            "cookies": [
+                {"status": "parsed", "secure": True, "http_only": False, "same_site": "none"},
+                {"status": "malformed"},
+            ],
+        },
+        "analyze_email_security_records": {
+            "ok": False,
+            "spf": {"status": "present", "records": ["v=spf1 -all"], "findings": []},
+            "dmarc": {"status": "error", "records": [], "findings": []},
+            "mx": {"status": "present", "records": [{"preference": 0, "exchange": "."}], "findings": []},
+        },
+    })
+    assert result["overall_score"] == 46.6
+    assert result["coverage_percent"] == 52.55
+    assert result["breakdown"] == {
+        "budget_points": 100, "applicable_points": 98, "completed_points": 51.5, "earned_points": 24,
+    }
+    assert {weakness["check"] for weakness in result["weaknesses"]} == {
+        "X-Frame-Options", "certificate_verification", "certificate_has_at_least_30_days_remaining",
+        "cookie_1_HttpOnly",
+    }
+    assert [check["status"] for check in result["category_scores"]["email_security_records"]["checks"]] == [
+        "passed", "unavailable", "not_applicable",
+    ]
+
+
+def test_security_score_handles_no_completed_checks_and_no_cookies():
+    result = server.calculate_security_score({
+        "check_security_headers": {"ok": False, "error": "Timed out."},
+        "check_cookie_security": {"ok": True, "cookies_returned": False, "cookies": []},
+    })
+    assert result["overall_score"] is None
+    assert result["coverage_percent"] == 0
+    assert result["breakdown"]["applicable_points"] == 85
+    assert result["weaknesses"] == []
+    assert result["category_scores"]["cookie_security"]["coverage_percent"] is None
+    assert all(
+        check["status"] == "not_applicable"
+        for check in result["category_scores"]["cookie_security"]["checks"]
+    )
+
+
+def test_security_score_detects_weak_configurations_from_samples():
+    result = server.calculate_security_score({
+        "analyze_ssl_certificate": {"ok": True, "hostname_valid": True, "days_remaining": 29},
+        "check_https_configuration": {
+            "ok": True,
+            "https": {"available": False, "error": "TLS certificate verification failed.", "verification_code": 18},
+            "http": {"redirects_to_https": False},
+        },
+        "check_cookie_security": {
+            "ok": True,
+            "cookies_returned": True,
+            "cookies": [
+                {"status": "parsed", "secure": False, "http_only": True, "same_site": "none"},
+            ],
+        },
+        "analyze_email_security_records": {
+            "spf": {
+                "status": "present", "records": ["v=spf1 +all"], "findings": ["spf_allows_any_sender"],
+            },
+            "dmarc": {"status": "missing", "records": [], "findings": []},
+            "mx": {"status": "name_not_found", "records": [], "findings": []},
+        },
+    })
+    assert result["overall_score"] == 35.71
+    assert result["coverage_percent"] == 70
+    assert {weakness["check"] for weakness in result["weaknesses"]} == {
+        "certificate_has_at_least_30_days_remaining", "verified_https_available",
+        "first_http_response_redirects_to_https", "cookie_1_Secure", "cookie_1_SameSite",
+        "spf", "dmarc", "mx",
+    }

@@ -1,6 +1,7 @@
 """Read-only website security inspection over MCP stdio."""
 
 from datetime import UTC, datetime
+from fractions import Fraction
 import http.client
 import ipaddress
 import os
@@ -527,6 +528,204 @@ def analyze_email_security_records(domain: str) -> dict[str, Any]:
         "dmarc": dmarc,
         "mx": mx,
         "interpretation": "Assess missing records against the domain's intended email use.",
+    }
+
+
+def _score_object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _score_status(outcome: Any) -> str:
+    if outcome is True:
+        return "passed"
+    if outcome is False:
+        return "failed"
+    return "unavailable"
+
+
+def _score_headers(result: dict[str, Any]) -> list[tuple[str, Fraction | int, str]]:
+    present = _score_object(result.get("present"))
+    missing = result.get("missing")
+    checks = []
+    for header in SECURITY_HEADERS:
+        outcome = None
+        if result.get("ok") is True:
+            values = present.get(header)
+            if isinstance(values, list) and values and all(isinstance(value, str) for value in values):
+                outcome = any(value.strip() for value in values)
+            elif isinstance(missing, list) and header in missing:
+                outcome = False
+        checks.append((header, 5, _score_status(outcome)))
+    return checks
+
+
+def _score_tls(result: dict[str, Any]) -> list[tuple[str, Fraction | int, str]]:
+    verified = result.get("ok") is True
+    code = result.get("verification_code")
+    verification_failed = result.get("ok") is False and type(code) is int
+    days = result.get("days_remaining")
+    hostname = result.get("hostname_valid")
+    lifetime = days >= 30 if verified and type(days) is int else None
+    if verification_failed and code == 10:
+        lifetime = False  # OpenSSL reports an expired certificate.
+    verification = _score_status(verified) if verified or verification_failed else "unavailable"
+    return [
+        ("certificate_verification", 15, verification),
+        ("certificate_hostname", 5, _score_status(hostname if verified or verification_failed else None)),
+        ("certificate_has_at_least_30_days_remaining", 5, _score_status(lifetime)),
+    ]
+
+
+def _score_https(result: dict[str, Any]) -> list[tuple[str, Fraction | int, str]]:
+    if result.get("ok") is not True:
+        result = {}
+    https = _score_object(result.get("https"))
+    http = _score_object(result.get("http"))
+    available = https.get("available")
+    if available is False and "error" in https and type(https.get("verification_code")) is not int:
+        available = None  # A connection or lookup error is inconclusive.
+    return [
+        ("verified_https_available", 10, _score_status(available)),
+        ("first_http_response_redirects_to_https", 10, _score_status(http.get("redirects_to_https"))),
+    ]
+
+
+def _score_cookies(result: dict[str, Any]) -> list[tuple[str, Fraction | int, str]]:
+    attributes = ("Secure", "HttpOnly", "SameSite")
+    cookies = result.get("cookies")
+    if result.get("ok") is not True or not isinstance(cookies, list):
+        return [(attribute, 5, "unavailable") for attribute in attributes]
+    if not cookies:
+        status = "not_applicable" if result.get("cookies_returned") is False else "unavailable"
+        return [(attribute, 5, status) for attribute in attributes]
+
+    checks = []
+    weight = Fraction(5, len(cookies))
+    for index, raw in enumerate(cookies, 1):
+        cookie = _score_object(raw)
+        outcomes = (None, None, None)
+        if cookie.get("status") == "parsed":
+            secure = cookie.get("secure")
+            same_site = cookie.get("same_site")
+            if same_site in ("lax", "strict"):
+                same_site_ok = True
+            elif same_site == "none":
+                same_site_ok = secure
+            else:
+                missing = cookie.get("missing_attributes")
+                findings = cookie.get("findings")
+                explicitly_bad = (
+                    (isinstance(missing, list) and "SameSite" in missing)
+                    or (isinstance(findings, list) and "invalid_samesite" in findings)
+                )
+                same_site_ok = False if explicitly_bad else None
+            outcomes = (secure, cookie.get("http_only"), same_site_ok)
+        checks.extend(
+            (f"cookie_{index}_{attribute}", weight, _score_status(outcome))
+            for attribute, outcome in zip(attributes, outcomes, strict=True)
+        )
+    return checks
+
+
+def _score_email(result: dict[str, Any]) -> list[tuple[str, Fraction | int, str]]:
+    checks = []
+    for name, weight in (("spf", 4), ("dmarc", 4), ("mx", 2)):
+        record = _score_object(result.get(name))
+        status = "unavailable"
+        records = record.get("records")
+        findings = record.get("findings")
+        if record.get("status") in ("missing", "name_not_found"):
+            status = "failed"
+        elif record.get("status") == "present" and isinstance(records, list) and records:
+            if name == "mx" and records == [{"preference": 0, "exchange": "."}]:
+                status = "not_applicable"
+            elif isinstance(findings, list):
+                status = "failed" if findings else "passed"
+        checks.append((name, weight, status))
+    return checks
+
+
+def _score_metrics(checks: list[tuple[str, Fraction | int, str]]) -> dict[str, Any]:
+    possible = sum(weight for _, weight, _ in checks)
+    applicable = sum(weight for _, weight, status in checks if status != "not_applicable")
+    completed = sum(weight for _, weight, status in checks if status in ("passed", "failed"))
+    earned = sum(weight for _, weight, status in checks if status == "passed")
+    return {
+        "budget_points": int(possible),
+        "applicable_points": round(float(applicable), 2),
+        "completed_points": round(float(completed), 2),
+        "earned_points": round(float(earned), 2),
+        "score": round(100 * float(earned / completed), 2) if completed else None,
+        "coverage_percent": round(100 * float(completed / applicable), 2) if applicable else None,
+    }
+
+
+@mcp.tool(structured_output=True)
+def calculate_security_score(results: dict[str, Any]) -> dict[str, Any]:
+    """Summarize already collected security tool results for the same website.
+
+    Invoke after the relevant checks have run. Map each original tool name to
+    its structured result. Omitted checks are unavailable. This tool makes no
+    network requests and uses only the supplied evidence.
+
+    Headers (30): 5 each for the six nonempty headers reported by
+    check_security_headers. Presence does not measure policy strength.
+    TLS (25): 15 for certificate verification, 5 for hostname validity, and
+    5 for at least 30 reported days remaining. An explicit expired certificate
+    fails the lifetime check. Unverified certificate details remain unavailable.
+    HTTPS (20): 10 for verified HTTPS availability and 10 for a first-hop HTTP
+    redirect to HTTPS. An observed HTTPS redirect earns points even when its
+    destination was out of scope, since the redirect check measures only the
+    first response. Inconclusive connection errors are unavailable.
+    Cookies (15): 5 each for Secure, HttpOnly, and recognized SameSite, divided
+    equally among returned cookies. SameSite=None requires Secure. Malformed
+    cookies are unavailable and a confirmed empty response is non-applicable.
+    Email (10): 4 each for SPF and DMARC and 2 for MX. A published record with
+    no reported findings earns full points. Missing records or findings earn
+    zero, and lookup errors are unavailable. A null MX is non-applicable.
+    Interpret missing mail records in light of the domain's intended use.
+
+    Every completed failed check earns zero. The score is earned points divided
+    by completed points, scaled to 100. Coverage is completed points divided
+    by applicable points, also scaled to 100. Non-applicable checks are
+    excluded from both denominators. Unavailable checks reduce coverage but
+    have no effect on the normalized score. Zero denominators return null.
+    """
+    categories = {}
+    weaknesses = []
+    all_checks = []
+    for category, tool, calculate in (
+        ("http_security_headers", "check_security_headers", _score_headers),
+        ("ssl_tls_certificate", "analyze_ssl_certificate", _score_tls),
+        ("https_configuration", "check_https_configuration", _score_https),
+        ("cookie_security", "check_cookie_security", _score_cookies),
+        ("email_security_records", "analyze_email_security_records", _score_email),
+    ):
+        checks = calculate(_score_object(results.get(tool)))
+        all_checks.extend(checks)
+        categories[category] = {
+            **_score_metrics(checks),
+            "checks": [
+                {
+                    "check": check,
+                    "status": status,
+                    "weight_points": round(float(weight), 4),
+                    "earned_points": round(float(weight), 4) if status == "passed" else 0,
+                }
+                for check, weight, status in checks
+            ],
+        }
+        weaknesses.extend(
+            {"category": category, "check": check}
+            for check, _, status in checks if status == "failed"
+        )
+    overall = _score_metrics(all_checks)
+    return {
+        "overall_score": overall["score"],
+        "coverage_percent": overall["coverage_percent"],
+        "breakdown": {key: value for key, value in overall.items() if key.endswith("_points")},
+        "category_scores": categories,
+        "weaknesses": weaknesses,
     }
 
 
