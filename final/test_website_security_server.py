@@ -4,9 +4,10 @@ import asyncio
 import os
 from pathlib import Path
 import socket
+import ssl
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import dns.exception
 from mcp import ClientSession, StdioServerParameters
@@ -120,7 +121,9 @@ def test_tool_can_be_discovered_and_called_over_stdio():
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = (await session.list_tools()).tools
-                    assert [tool.name for tool in tools] == ["check_security_headers"]
+                    assert {tool.name for tool in tools} == {
+                        "check_security_headers", "analyze_ssl_certificate", "check_https_configuration",
+                    }
                     result = await session.call_tool(
                         "check_security_headers", {"url": "https://audit.example"}
                     )
@@ -128,5 +131,149 @@ def test_tool_can_be_discovered_and_called_over_stdio():
                         "ok": False,
                         "error": "The target origin is not authorized.",
                     }
+                    for name in ("analyze_ssl_certificate", "check_https_configuration"):
+                        result = await session.call_tool(name, {"url": "https://audit.example"})
+                        assert not result.isError
+                        assert result.structuredContent["ok"] is False
 
     asyncio.run(verify())
+
+
+@pytest.fixture
+def authorized_website(monkeypatch):
+    monkeypatch.setenv(server.ALLOWED_ORIGINS_ENV, "http://audit.example,https://audit.example")
+    address = Mock(return_value="1.1.1.1")
+    monkeypatch.setattr(server, "_public_address", address)
+    return address
+
+
+def test_analyze_ssl_certificate_uses_verified_context(monkeypatch, authorized_website):
+    connection = MagicMock()
+    connect = Mock(return_value=connection)
+    monkeypatch.setattr(server.socket, "create_connection", connect)
+    certificate = {
+        "issuer": ((("commonName", "Example issuer"),),),
+        "subject": ((("commonName", "audit.example"),),),
+        "notAfter": "Jan 11 12:00:00 2040 GMT",
+    }
+    tls_socket = MagicMock()
+    tls_socket.__enter__.return_value.getpeercert.return_value = certificate
+
+    def wrap_socket(context, raw_socket, *, server_hostname):
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname
+        assert raw_socket is connection.__enter__.return_value
+        assert server_hostname == "audit.example"
+        return tls_socket
+
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap_socket)
+    clock = Mock(wraps=server.datetime)
+    clock.now.return_value = server.datetime(2040, 1, 1, tzinfo=server.UTC)
+    monkeypatch.setattr(server, "datetime", clock)
+
+    assert server.analyze_ssl_certificate("http://audit.example/page") == {
+        "ok": True,
+        "issuer": [{"commonName": "Example issuer"}],
+        "subject": [{"commonName": "audit.example"}],
+        "expiration_date": "2040-01-11T12:00:00+00:00",
+        "hostname_valid": True,
+        "days_remaining": 10,
+    }
+    authorized_website.assert_called_once_with("audit.example")
+    connect.assert_called_once_with(("1.1.1.1", 443), timeout=server.TIMEOUT_SECONDS)
+
+
+def _verification_error(code):
+    error = ssl.SSLCertVerificationError("verification failed")
+    error.verify_code = code
+    error.verify_message = "example certificate verification error"
+    return error
+
+
+@pytest.mark.parametrize("code,validity", [(62, False), (64, False), (10, None), (18, None)])
+def test_analyze_ssl_certificate_rejects_bad_certificates(
+    monkeypatch, authorized_website, code, validity
+):
+    monkeypatch.setattr(server.socket, "create_connection", Mock(return_value=MagicMock()))
+    handshake = Mock(side_effect=_verification_error(code))
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", handshake)
+    result = server.analyze_ssl_certificate("https://audit.example")
+    assert result["ok"] is False
+    assert result["hostname_valid"] is validity
+    assert result["verification_code"] == code
+    assert "subject" not in result
+    handshake.assert_called_once()
+
+
+def test_analyze_ssl_certificate_requires_authorized_https_origin(monkeypatch):
+    monkeypatch.setenv(server.ALLOWED_ORIGINS_ENV, "http://audit.example")
+    resolve = Mock()
+    monkeypatch.setattr(server, "_public_address", resolve)
+    assert server.analyze_ssl_certificate("http://audit.example")["ok"] is False
+    resolve.assert_not_called()
+
+
+def test_analyze_ssl_certificate_reports_connection_timeout(monkeypatch, authorized_website):
+    monkeypatch.setattr(server.socket, "create_connection", Mock(side_effect=TimeoutError))
+    assert "timed out" in server.analyze_ssl_certificate("https://audit.example")["error"]
+
+
+@pytest.mark.parametrize(
+    "status,location,expected",
+    [
+        (301, "https://audit.example/new#section", True),
+        (308, "https://169.254.169.254/new", True),
+        (302, "/same-scheme", False),
+        (200, None, False),
+        (302, None, None),
+    ],
+)
+def test_check_https_configuration_checks_only_authorized_origins(
+    monkeypatch, authorized_website, status, location, expected
+):
+    https_head = Mock(return_value=(403, {}))
+    monkeypatch.setattr(server, "_head", https_head)
+    client, peer = socket.socketpair()
+    with client, peer:
+        peer.settimeout(1)
+        location_header = f"Location: {location}\r\n" if location else ""
+        peer.sendall(f"HTTP/1.1 {status} Test\r\n{location_header}\r\n".encode("ascii"))
+        connection = Mock(wraps=client, close=Mock(), setsockopt=Mock())
+        connect = Mock(return_value=connection)
+        monkeypatch.setattr(server.socket, "create_connection", connect)
+        result = server.check_https_configuration("https://audit.example/page?q=1")
+        assert peer.recv(4096).startswith(b"HEAD /page?q=1 HTTP/1.1\r\n")
+
+    assert result["https"] == {"available": True, "status_code": 403}
+    assert result["http"]["redirects_to_https"] is expected
+    if location:
+        assert result["http"]["redirect_origin_authorized"] == ("169.254" not in location)
+    authorized_website.assert_called_once_with("audit.example")
+    https_head.assert_called_once_with(("https", "audit.example", 443), "/page?q=1", "1.1.1.1")
+    connect.assert_called_once_with(("1.1.1.1", 80), server.TIMEOUT_SECONDS, None)
+
+
+def test_check_https_configuration_rejects_bad_tls_and_skips_unauthorized_http(
+    monkeypatch, authorized_website
+):
+    monkeypatch.setenv(server.ALLOWED_ORIGINS_ENV, "https://audit.example:8443")
+    https_head = Mock(side_effect=_verification_error(18))
+    monkeypatch.setattr(server, "_head", https_head)
+    http_head = Mock()
+    monkeypatch.setattr(server, "_http_redirect", http_head)
+    result = server.check_https_configuration("https://audit.example:8443")
+    assert result["https"]["available"] is False
+    assert result["https"]["verification_code"] == 18
+    assert result["http"]["redirects_to_https"] is None
+    https_head.assert_called_once_with(("https", "audit.example", 8443), "/", "1.1.1.1")
+    http_head.assert_not_called()
+
+
+def test_new_tools_reject_authorized_private_address(monkeypatch):
+    origin = "https://169.254.169.254"
+    monkeypatch.setenv(server.ALLOWED_ORIGINS_ENV, origin)
+    connect = Mock()
+    monkeypatch.setattr(server.socket, "create_connection", connect)
+    for tool in (server.analyze_ssl_certificate, server.check_https_configuration):
+        assert tool(origin)["ok"] is False
+    connect.assert_not_called()

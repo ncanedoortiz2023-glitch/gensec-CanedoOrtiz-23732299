@@ -1,11 +1,14 @@
-"""Read-only website security header inspection over MCP stdio."""
+"""Read-only website security inspection over MCP stdio."""
 
+from datetime import UTC, datetime
 import http.client
 import ipaddress
 import os
 import re
 import socket
-from urllib.parse import quote, urlsplit
+import ssl
+from typing import Any
+from urllib.parse import quote, urldefrag, urljoin, urlsplit
 
 import dns.exception
 import dns.resolver
@@ -165,6 +168,162 @@ def check_security_headers(url: str) -> dict[str, bool | int | str | dict[str, l
         "present": present,
         "missing": [name for name in SECURITY_HEADERS if name not in present],
     }
+
+
+def _target_for_scheme(origin: tuple[str, str, int], scheme: str) -> tuple[str, str, int]:
+    if origin[0] == scheme:
+        return origin
+    return scheme, origin[1], 443 if scheme == "https" else 80
+
+
+def _connection_failure(error: Exception) -> dict[str, Any]:
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return {
+            "error": "TLS certificate verification failed.",
+            "verification_code": error.verify_code,
+            "verification_message": error.verify_message,
+        }
+    if isinstance(error, (TimeoutError, dns.exception.Timeout)):
+        return {"error": "The target lookup or connection timed out."}
+    if isinstance(error, dns.exception.DNSException):
+        return {"error": "The target hostname could not be resolved."}
+    if isinstance(error, ValueError):
+        return {"error": str(error)}
+    if isinstance(error, ssl.SSLError):
+        return {"error": "The TLS handshake failed."}
+    return {"error": "Communication with the target failed."}
+
+
+CONNECTION_ERRORS = (OSError, http.client.HTTPException, dns.exception.DNSException, ValueError)
+
+
+@mcp.tool(structured_output=True)
+def analyze_ssl_certificate(url: str) -> dict[str, Any]:
+    """Inspect the verified TLS certificate for an authorized website.
+
+    Invoke when the user asks who issued a site's certificate, whether it
+    matches the hostname, or when it expires. HTTPS URLs retain their port;
+    HTTP URLs select HTTPS on port 443. Both the supplied and probed origins
+    must be on WEBSITE_SECURITY_ALLOWED_ORIGINS. The tool performs only a TLS
+    handshake. Verification failures return diagnostic details. Hostname
+    validity is unknown when verification fails before the hostname check.
+    """
+    try:
+        origin, _ = _parse_url(url)
+        target = _target_for_scheme(origin, "https")
+        allowed = _allowed_origins()
+        if origin not in allowed or target not in allowed:
+            return {"ok": False, "error": "The supplied and HTTPS origins must be authorized."}
+        _, host, port = target
+        address = _public_address(host)
+        context = ssl.create_default_context()
+        with socket.create_connection((address, port), timeout=TIMEOUT_SECONDS) as connection:
+            with context.wrap_socket(connection, server_hostname=host) as tls:
+                certificate = tls.getpeercert()
+        if not certificate or "notAfter" not in certificate:
+            return {"ok": False, "error": "The verified certificate had no expiration date."}
+        expiration = datetime.fromtimestamp(ssl.cert_time_to_seconds(certificate["notAfter"]), UTC)
+    except CONNECTION_ERRORS as error:
+        result = {"ok": False, "hostname_valid": None, **_connection_failure(error)}
+        # OpenSSL verification codes for DNS hostname and IP address mismatch.
+        if isinstance(error, ssl.SSLCertVerificationError) and error.verify_code in (62, 64):
+            result["hostname_valid"] = False
+        return result
+
+    return {
+        "ok": True,
+        "issuer": [dict(group) for group in certificate.get("issuer", ())],
+        "subject": [dict(group) for group in certificate.get("subject", ())],
+        "expiration_date": expiration.isoformat(),
+        "hostname_valid": True,
+        "days_remaining": (expiration - datetime.now(UTC)).days,
+    }
+
+
+def _http_redirect(
+    target: tuple[str, str, int], path: str, address: str
+) -> tuple[int, str | None]:
+    _, host, port = target
+    connection = http.client.HTTPConnection(host, port, timeout=TIMEOUT_SECONDS)
+
+    def connect_to_validated_address(_destination, timeout, source_address):
+        return socket.create_connection((address, port), timeout, source_address)
+
+    connection._create_connection = connect_to_validated_address
+    try:
+        connection.request("HEAD", path)
+        with connection.getresponse() as response:
+            locations = response.headers.get_all("Location", [])
+            return response.status, locations[0] if len(locations) == 1 else None
+    finally:
+        connection.close()
+
+
+def _redirect_origin(
+    target: tuple[str, str, int], path: str, location: str
+) -> tuple[str, str, int]:
+    _, host, port = target
+    authority = f"[{host}]" if ":" in host else host
+    destination = urljoin(f"http://{authority}:{port}{path}", location)
+    origin, _ = _parse_url(urldefrag(destination).url)
+    return origin
+
+
+@mcp.tool(structured_output=True)
+def check_https_configuration(url: str) -> dict[str, Any]:
+    """Check verified HTTPS availability and whether HTTP redirects to HTTPS.
+
+    Invoke when the user asks whether an authorized page serves HTTPS or
+    upgrades HTTP requests. The supplied origin must be allowed. Each scheme
+    is probed only if its exact origin is listed in WEBSITE_SECURITY_ALLOWED_ORIGINS.
+    The supplied scheme keeps its port, and the other uses its default port.
+    Both checks use HEAD on the supplied path. HTTPS availability requires a
+    certificate-verified HTTP response. The HTTP check reports only the first
+    redirect and whether its destination origin is authorized. No redirect is
+    followed. A null finding means the corresponding check was inconclusive.
+    """
+    try:
+        origin, path = _parse_url(url)
+        allowed = _allowed_origins()
+        if origin not in allowed:
+            return {"ok": False, "error": "The target origin is not authorized."}
+        address = _public_address(origin[1])
+    except CONNECTION_ERRORS as error:
+        return {"ok": False, **_connection_failure(error)}
+
+    https_target = _target_for_scheme(origin, "https")
+    https: dict[str, Any] = {"available": None}
+    if https_target in allowed:
+        try:
+            status, _ = _head(https_target, path, address)
+            https.update(available=True, status_code=status)
+        except CONNECTION_ERRORS as error:
+            https.update(available=False, **_connection_failure(error))
+    else:
+        https["error"] = "The HTTPS origin is not authorized."
+
+    http_target = _target_for_scheme(origin, "http")
+    http: dict[str, Any] = {"redirects_to_https": None}
+    if http_target in allowed:
+        try:
+            status, location = _http_redirect(http_target, path, address)
+            http["status_code"] = status
+            if status not in {301, 302, 303, 307, 308}:
+                http["redirects_to_https"] = False
+            elif not location:
+                http["error"] = "The redirect did not contain a single Location header."
+            else:
+                destination = _redirect_origin(http_target, path, location)
+                http.update(
+                    redirects_to_https=destination[0] == "https",
+                    redirect_origin_authorized=destination in allowed,
+                )
+        except CONNECTION_ERRORS as error:
+            http.update(_connection_failure(error))
+    else:
+        http["error"] = "The HTTP origin is not authorized."
+
+    return {"ok": True, "https": https, "http": http}
 
 
 if __name__ == "__main__":
