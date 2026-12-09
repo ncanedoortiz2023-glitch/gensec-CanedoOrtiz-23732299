@@ -4,8 +4,8 @@ version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [
     "dnspython>=2.9.2",
-    "fast-agent-mcp>=0.10.80",
-    "mcp>=2.3.0",
+    "fast-agent-mcp<0.10.80",
+    "mcp>=1,<2",
     "pytest>=9.2.0",
     "requests>=2.34.2",
 ]
