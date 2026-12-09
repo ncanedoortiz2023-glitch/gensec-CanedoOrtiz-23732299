@@ -1,0 +1,18 @@
+default_model: google.gemini-3.5-flash
+auto_sampling: false
+session_history: false
+logger:
+  type: none
+  progress_display: false
+  show_tools: false
+otel:
+  enabled: false
+mcp:
+  servers:
+    website_security:
+      transport: stdio
+      command: uv
+      args: [run, --locked, python, -B, website_security_server.py]
+      cwd: "."
+      env:
+        WEBSITE_SECURITY_ALLOWED_ORIGINS: "${WEBSITE_SECURITY_ALLOWED_ORIGINS:}"
